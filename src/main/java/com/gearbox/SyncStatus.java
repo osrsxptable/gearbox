@@ -1,88 +1,24 @@
 package com.gearbox;
 
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Set;
-
-/**
- * What the "Sync status" box shows: which parts of the account have been read, the first thing the player can open
- * to fill a gap, and when the last upload was accepted. Local only; it sends nothing.
- */
+/** The words the side panel shows. Local only; it sends nothing. */
 final class SyncStatus
 {
-	static final String READ = "Read";
-	static final String MISSING = "Missing";
-	static final String OPTIONAL = "Not seen";
-
-	/** Snapshot key, row label, next-step hint, and whether every account has it. */
-	static final Object[][] PARTS = {
-		{"bank", "Bank", "Open your bank once.", true},
-		{"collection_log", "Collection log", "Open your collection log.", true},
-		{"poh_costume_room", "House costume room", "Open a costume room storage in your house.", false},
-		{"group_storage", "Group storage", "Open your group storage.", false},
-	};
-
-	private Set<String> keys = Collections.emptySet();
-	private boolean built;
-	private boolean groupIronman;
-
-	/** The last snapshot's top-level keys. */
-	void built(Set<String> snapshotKeys)
+	private SyncStatus()
 	{
-		keys = new HashSet<>(snapshotKeys);
-		built = true;
-		groupIronman = keys.contains("group_ironman");
 	}
 
-	void reset()
+	/** The next thing to open so the sync is complete, or null when nothing is left. */
+	static String nextStep(boolean logSeen)
 	{
-		keys = Collections.emptySet();
-		built = false;
-		groupIronman = false;
-	}
-
-	/** Rows of {label, state}. Group storage is listed only for Group Ironman accounts. */
-	List<String[]> rows()
-	{
-		List<String[]> out = new ArrayList<>();
-		for (Object[] p : PARTS)
+		if (!logSeen)
 		{
-			String key = (String) p[0];
-			if ("group_storage".equals(key) && !groupIronman)
-			{
-				continue;
-			}
-			String state = keys.contains(key) ? READ : (boolean) p[3] ? MISSING : OPTIONAL;
-			out.add(new String[]{(String) p[1], state});
-		}
-		return out;
-	}
-
-	/** The first thing to open, needed parts first; null when nothing is left. */
-	String nextStep()
-	{
-		if (!built)
-		{
-			return null;
-		}
-		for (boolean needed : new boolean[]{true, false})
-		{
-			for (Object[] p : PARTS)
-			{
-				String key = (String) p[0];
-				if ((boolean) p[3] == needed && !keys.contains(key) && !("group_storage".equals(key) && !groupIronman))
-				{
-					return (String) p[2];
-				}
-			}
+			return "Open your collection log.";
 		}
 		return null;
 	}
 
 	/**
-	 * The footer line.
+	 * The last-sync line.
 	 *
 	 * @param linked     a Sync link is set
 	 * @param refused    the server refused the link (403)
@@ -101,13 +37,13 @@ final class SyncStatus
 		}
 		if (lastFailMs > lastOkMs)
 		{
-			return "Upload failed. It will retry.";
+			return "Last sync failed. Press Sync now to try again.";
 		}
 		if (lastOkMs <= 0)
 		{
-			return "Not uploaded yet.";
+			return "Not synced yet.";
 		}
-		return "Last upload: " + ago(nowMs - lastOkMs);
+		return "Last sync: " + ago(nowMs - lastOkMs);
 	}
 
 	static String ago(long ms)

@@ -6,6 +6,7 @@ import com.google.gson.JsonParser;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import okhttp3.OkHttpClient;
 import okhttp3.mockwebserver.MockResponse;
@@ -22,10 +23,15 @@ import static org.junit.Assert.assertTrue;
 public class SnapshotUploaderTest
 {
 	private static final String TOKEN = "0123456789abcdef0123456789abcdef";
-	private SyncLink link;
+	private static final long A = 111L;
+	private static final long B = 222L;
+	private static final Runnable NOOP = () -> { };
+	private static final MockResponse OK = new MockResponse().setBody("{\"ok\":true}");
 
+	private SyncLink link;
 	private MockWebServer server;
 	private final AtomicLong now = new AtomicLong(1_000_000L);
+	private final AtomicBoolean allowed = new AtomicBoolean(true);
 	private SnapshotUploader uploader;
 
 	@Before
@@ -33,7 +39,7 @@ public class SnapshotUploaderTest
 	{
 		server = new MockWebServer();
 		server.start();
-		uploader = new SnapshotUploader(new OkHttpClient(), new Gson(), now::get);
+		uploader = new SnapshotUploader(new OkHttpClient(), new Gson(), now::get, allowed::get);
 		link = new SyncLink(server.url("/ingest"), TOKEN);
 	}
 
@@ -70,201 +76,175 @@ public class SnapshotUploaderTest
 	@Test
 	public void sendsTokenAndSnapshotInOneBody() throws Exception
 	{
-		server.enqueue(new MockResponse().setBody("{\"ok\":true}"));
-		uploader.offer(link, snapshot(10, 1), true);
+		server.enqueue(OK);
+		assertEquals(SnapshotUploader.Result.SENT, uploader.send(A, link, snapshot(10, 1), NOOP));
 		RecordedRequest r = next();
 		settle();
 		assertEquals("POST", r.getMethod());
 		JsonObject body = new JsonParser().parse(r.getBody().readUtf8()).getAsJsonObject();
 		assertEquals(TOKEN, body.get("token").getAsString());
 		assertEquals(10, body.getAsJsonObject("snapshot").get("xp").getAsInt());
-		assertFalse(uploader.hasPending());
-	}
-
-	@Test
-	public void standbySnapshotWaitsForATrigger() throws Exception
-	{
-		uploader.offer(link, snapshot(10, 1), false);
-		uploader.tick();
-		assertNull(server.takeRequest(200, TimeUnit.MILLISECONDS));
-		server.enqueue(new MockResponse().setBody("{\"ok\":true}"));
-		uploader.flush(false);
-		next();
-		settle();
-		assertEquals(1, server.getRequestCount());
 	}
 
 	@Test
 	public void unchangedSnapshotIsNotSentAgain() throws Exception
 	{
-		server.enqueue(new MockResponse().setBody("{\"ok\":true}"));
-		uploader.offer(link, snapshot(10, 1), true);
+		server.enqueue(OK);
+		uploader.send(A, link, snapshot(10, 1), NOOP);
 		next();
 		settle();
-		now.addAndGet(SnapshotUploader.MIN_GAP_MS);
-		uploader.offer(link, snapshot(10, 99), true);
-		assertFalse(uploader.hasPending());
+		assertEquals(SnapshotUploader.Result.UNCHANGED, uploader.send(A, link, snapshot(10, 99), NOOP));
 		assertEquals(1, server.getRequestCount());
 	}
 
 	@Test
-	public void keepsAtMostOneUploadAMinuteAndSendsTheNewest() throws Exception
+	public void collectionLogConfirmTimeAloneIsNotAChange() throws Exception
 	{
-		server.enqueue(new MockResponse().setBody("{\"ok\":true}"));
-		server.enqueue(new MockResponse().setBody("{\"ok\":true}"));
-		uploader.offer(link, snapshot(10, 1), true);
+		server.enqueue(OK);
+		Map<String, Object> a = snapshot(10, 1);
+		Map<String, Object> logA = new LinkedHashMap<>();
+		logA.put("obtained_item_ids", java.util.Arrays.asList(1, 2));
+		logA.put("verified_at_ms", 5L);
+		a.put("collection_log", logA);
+		uploader.send(A, link, a, NOOP);
 		next();
 		settle();
-		uploader.offer(link, snapshot(11, 2), true);
-		uploader.offer(link, snapshot(12, 3), true);
-		uploader.tick();
+		Map<String, Object> b = snapshot(10, 2);
+		Map<String, Object> logB = new LinkedHashMap<>(logA);
+		logB.put("verified_at_ms", 9L);
+		b.put("collection_log", logB);
+		assertEquals(SnapshotUploader.Result.UNCHANGED, uploader.send(A, link, b, NOOP));
+		assertEquals(5L, logA.get("verified_at_ms"));
+	}
+
+	@Test
+	public void failedUploadIsNeverRetriedOnItsOwn() throws Exception
+	{
+		// OkHttp would repeat a replayable body after a 408 or a 503 with Retry-After: 0.
+		server.enqueue(new MockResponse().setResponseCode(408));
+		server.enqueue(new MockResponse().setResponseCode(503).setHeader("Retry-After", "0"));
+		server.enqueue(OK);
+		uploader.send(A, link, snapshot(10, 1), NOOP);
+		next();
+		settle();
+		Thread.sleep(200);
 		assertEquals(1, server.getRequestCount());
-		now.addAndGet(SnapshotUploader.MIN_GAP_MS);
-		uploader.tick();
-		RecordedRequest r = next();
+		uploader.send(A, link, snapshot(10, 1), NOOP);
+		next();
 		settle();
-		assertTrue(r.getBody().readUtf8().contains("\"xp\":12"));
+		Thread.sleep(200);
 		assertEquals(2, server.getRequestCount());
+		long[] last = uploader.lastResults(A);
+		assertTrue(last[1] > 0 && last[0] == 0);
 	}
 
 	@Test
-	public void retriesAfterServerErrorWithGrowingBackoff() throws Exception
+	public void retryAfterNeverSchedulesASend() throws Exception
 	{
-		server.enqueue(new MockResponse().setResponseCode(500));
-		server.enqueue(new MockResponse().setResponseCode(503));
-		server.enqueue(new MockResponse().setBody("{\"ok\":true}"));
-		uploader.offer(link, snapshot(10, 1), true);
+		server.enqueue(new MockResponse().setResponseCode(429).setHeader("Retry-After", "1"));
+		uploader.send(A, link, snapshot(10, 1), NOOP);
 		next();
 		settle();
-		assertTrue(uploader.hasPending());
-		now.addAndGet(SnapshotUploader.MIN_GAP_MS);
-		uploader.tick();
-		next();
-		settle();
-		now.addAndGet(SnapshotUploader.MIN_GAP_MS);
-		uploader.tick();
-		assertEquals(2, server.getRequestCount());
-		now.addAndGet(SnapshotUploader.MIN_GAP_MS);
-		uploader.tick();
-		next();
-		settle();
-		assertEquals(3, server.getRequestCount());
-		assertFalse(uploader.hasPending());
-	}
-
-	@Test
-	public void honoursRetryAfterOnTooManyRequests() throws Exception
-	{
-		server.enqueue(new MockResponse().setResponseCode(429).setHeader("Retry-After", "300"));
-		server.enqueue(new MockResponse().setBody("{\"ok\":true}"));
-		uploader.offer(link, snapshot(10, 1), true);
-		next();
-		settle();
-		now.addAndGet(299_000L);
-		uploader.tick();
+		assertNull(server.takeRequest(1500, TimeUnit.MILLISECONDS));
 		assertEquals(1, server.getRequestCount());
-		now.addAndGet(1_000L);
-		uploader.tick();
-		next();
-		settle();
-		assertEquals(2, server.getRequestCount());
 	}
 
 	@Test
-	public void dropsSnapshotTheServerRefuses() throws Exception
+	public void requestIsCancelledWhenSendingIsNoLongerAllowed() throws Exception
 	{
-		server.enqueue(new MockResponse().setResponseCode(400));
-		uploader.offer(link, snapshot(10, 1), true);
+		allowed.set(false);
+		server.enqueue(OK);
+		assertEquals(SnapshotUploader.Result.SENT, uploader.send(A, link, snapshot(10, 1), NOOP));
+		settle();
+		assertNull(server.takeRequest(200, TimeUnit.MILLISECONDS));
+		assertTrue(uploader.lastResults(A)[1] > 0);
+		allowed.set(true);
+		assertEquals(SnapshotUploader.Result.SENT, uploader.send(A, link, snapshot(10, 1), NOOP));
 		next();
 		settle();
-		assertFalse(uploader.hasPending());
+		assertEquals(1, server.getRequestCount());
 	}
 
 	@Test
 	public void sendsNothingWithoutALink() throws Exception
 	{
-		uploader.offer(null, snapshot(10, 1), true);
+		assertEquals(SnapshotUploader.Result.REFUSED, uploader.send(A, null, snapshot(10, 1), NOOP));
 		assertNull(server.takeRequest(200, TimeUnit.MILLISECONDS));
-		assertFalse(uploader.hasPending());
 	}
 
 	@Test
-	public void honoursRetryAfterOnAnyStatusAndKeepsContendedSnapshot() throws Exception
-	{
-		server.enqueue(new MockResponse().setResponseCode(409).setHeader("Retry-After", "10"));
-		server.enqueue(new MockResponse().setBody("{\"ok\":true}"));
-		uploader.offer(link, snapshot(10, 1), true);
-		next();
-		settle();
-		assertTrue(uploader.hasPending());
-		now.addAndGet(10_000L);
-		uploader.tick();
-		next();
-		settle();
-		assertEquals(2, server.getRequestCount());
-	}
-
-	@Test
-	public void stopsSendingAfterRevokedTokenUntilItChanges() throws Exception
+	public void stopsSendingAfterRevokedTokenUntilTheLinkIsSavedAgain() throws Exception
 	{
 		server.enqueue(new MockResponse().setResponseCode(403));
-		server.enqueue(new MockResponse().setBody("{\"ok\":true}"));
-		uploader.offer(link, snapshot(10, 1), true);
+		server.enqueue(OK);
+		uploader.send(A, link, snapshot(10, 1), NOOP);
 		next();
 		settle();
 		assertTrue(uploader.refused(link));
-		now.addAndGet(SnapshotUploader.MAX_BACKOFF_MS);
-		uploader.offer(link, snapshot(11, 2), true);
-		assertNull(server.takeRequest(200, TimeUnit.MILLISECONDS));
-		uploader.offer(new SyncLink(server.url("/ingest"), "fedcba9876543210fedcba9876543210"), snapshot(11, 2), true);
-		next();
-		settle();
-		assertEquals(2, server.getRequestCount());
-	}
-
-	@Test
-	public void savingTheRefusedLinkAgainClearsTheBlock() throws Exception
-	{
-		server.enqueue(new MockResponse().setResponseCode(403));
-		server.enqueue(new MockResponse().setBody("{\"ok\":true}"));
-		uploader.offer(link, snapshot(10, 1), true);
-		next();
-		settle();
-		assertTrue(uploader.refused(link));
+		assertEquals(SnapshotUploader.Result.REFUSED, uploader.send(A, link, snapshot(11, 2), NOOP));
 		uploader.clear();
 		assertFalse(uploader.refused(link));
-		now.addAndGet(SnapshotUploader.MAX_BACKOFF_MS);
-		uploader.offer(link, snapshot(11, 2), true);
+		assertEquals(SnapshotUploader.Result.SENT, uploader.send(A, link, snapshot(11, 2), NOOP));
 		next();
 		settle();
 		assertEquals(2, server.getRequestCount());
-	}
-
-	@Test
-	public void shutdownFlushSkipsTheGapAndCompletesOnAnswer() throws Exception
-	{
-		server.enqueue(new MockResponse().setBody("{\"ok\":true}"));
-		server.enqueue(new MockResponse().setBody("{\"ok\":true}"));
-		uploader.offer(link, snapshot(10, 1), true);
-		next();
-		settle();
-		uploader.offer(link, snapshot(11, 2), false);
-		uploader.flush(true).get(5, TimeUnit.SECONDS);
-		assertEquals(2, server.getRequestCount());
-		assertFalse(uploader.hasPending());
-		assertTrue(uploader.flush(true).isDone());
 	}
 
 	@Test
 	public void postsToTheLinkWithoutItsTokenParameter() throws Exception
 	{
-		server.enqueue(new MockResponse().setBody("{\"ok\":true}"));
-		uploader.offer(new SyncLink(server.url("/ingest?a=1"), null), snapshot(10, 1), true);
+		server.enqueue(OK);
+		uploader.send(A, new SyncLink(server.url("/ingest?a=1"), null), snapshot(10, 1), NOOP);
 		RecordedRequest r = next();
 		settle();
 		assertEquals("/ingest?a=1", r.getPath());
 		JsonObject body = new JsonParser().parse(r.getBody().readUtf8()).getAsJsonObject();
 		assertFalse(body.has("token"));
 		assertTrue(body.has("snapshot"));
+	}
+
+	@Test
+	public void cooldownStartsOnlyWhenTheRequestLeaves() throws Exception
+	{
+		java.util.concurrent.atomic.AtomicInteger left = new java.util.concurrent.atomic.AtomicInteger();
+		allowed.set(false);
+		uploader.send(A, link, snapshot(10, 1), left::incrementAndGet);
+		settle();
+		assertEquals(0, left.get());
+		allowed.set(true);
+		server.enqueue(OK);
+		uploader.send(A, link, snapshot(10, 1), left::incrementAndGet);
+		next();
+		settle();
+		assertEquals(1, left.get());
+	}
+
+	@Test
+	public void aCancelledAnswerRestoresNoFailureOrRefusal() throws Exception
+	{
+		server.enqueue(new MockResponse().setResponseCode(403).setHeadersDelay(300, TimeUnit.MILLISECONDS));
+		uploader.send(A, link, snapshot(10, 1), NOOP);
+		next();
+		uploader.clear();
+		Thread.sleep(600);
+		assertFalse(uploader.refused(link));
+		assertEquals(0, uploader.lastResults(A)[1]);
+	}
+
+	@Test
+	public void eachAccountKeepsItsOwnLastSyncAndStatus() throws Exception
+	{
+		server.enqueue(OK);
+		server.enqueue(new MockResponse().setResponseCode(500));
+		uploader.send(A, link, snapshot(10, 1), NOOP);
+		next();
+		settle();
+		uploader.send(B, link, snapshot(20, 1), NOOP);
+		next();
+		settle();
+		assertTrue(uploader.lastResults(A)[0] > 0 && uploader.lastResults(A)[1] == 0);
+		assertTrue(uploader.lastResults(B)[0] == 0 && uploader.lastResults(B)[1] > 0);
+		assertEquals(SnapshotUploader.Result.UNCHANGED, uploader.send(A, link, snapshot(10, 2), NOOP));
+		assertEquals(2, server.getRequestCount());
 	}
 }

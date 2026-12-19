@@ -8,21 +8,12 @@ import net.runelite.api.gameval.DBTableID;
 import net.runelite.api.gameval.VarPlayerID;
 import net.runelite.api.gameval.VarbitID;
 
-/** Current slayer task, points, streak and the unlocks that decide slayer gear. Client thread only. */
+/** The current slayer task. Client thread only. */
 final class SlayerInfo
 {
 	/** The task id the game uses for "kill a boss"; the boss itself is in a varbit. */
 	static final int BOSS_TASK = 98;
-	static final int KRYSTILIA = 7;
-	static final int MORTIMER = 10;
 	static final int TASK_LENGTH_MODIFIER = 2;
-	static final Object[] UNLOCKS = {
-		"slayer_helm", VarbitID.SLAYER_HELM_UNLOCKED,
-		"slayer_ring", VarbitID.SLAYER_RING_UNLOCKED,
-		"broad_ammo", VarbitID.SLAYER_AMMO_UNLOCKED,
-		"superiors", VarbitID.SLAYER_UNLOCK_SUPERIORMOBS,
-		"boss_tasks", VarbitID.SLAYER_UNLOCK_BOSSES,
-	};
 	static final int MAX_NAME = 64;
 
 	private SlayerInfo()
@@ -55,16 +46,6 @@ final class SlayerInfo
 			}
 		}
 		block.put("task", task);
-		block.put("points", client.getVarbitValue(VarbitID.SLAYER_POINTS));
-		int master = client.getVarbitValue(VarbitID.SLAYER_MASTER);
-		block.put("master_raw", master);
-		block.put("streak", streak(client, master));
-		Map<String, Object> unlocks = new LinkedHashMap<>();
-		for (int i = 0; i < UNLOCKS.length; i += 2)
-		{
-			unlocks.put((String) UNLOCKS[i], client.getVarbitValue((int) UNLOCKS[i + 1]) == 1);
-		}
-		block.put("unlocks", unlocks);
 		return block;
 	}
 
@@ -78,20 +59,6 @@ final class SlayerInfo
 			start += client.getVarbitValue(VarbitID.SLAYER_MODIFIER_NEGATIVE) == 1 ? -value : value;
 		}
 		return start;
-	}
-
-	/** The streak the slayer helper shows: Krystilia and Mortimer keep their own. */
-	static int streak(Client client, int master)
-	{
-		switch (master)
-		{
-			case KRYSTILIA:
-				return client.getVarbitValue(VarbitID.SLAYER_WILDERNESS_TASKS_COMPLETED);
-			case MORTIMER:
-				return client.getVarpValue(VarPlayerID.SLAYER_MORTIMER_TASKS_COMPLETED);
-			default:
-				return client.getVarbitValue(VarbitID.SLAYER_TASKS_COMPLETED);
-		}
 	}
 
 	/** The task's name from the game's slayer task table, or null when the table has no row for it. */

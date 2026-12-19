@@ -1,26 +1,29 @@
 # Gearbox
 
-Keep your account in sync with an endpoint of your choice, such as a gear or progress tool, so you never have to type in your stats, bank or gear by hand.
+Keeps a gear or progress tool in sync with your account, so you never type in your stats or gear by hand.
 
 ## How to use it
 
-1. Get a sync link (an https endpoint) from the tool you want to use.
+1. Get a sync link (an https address) from the tool you want to use.
 2. Paste it into Gearbox's **Sync link** setting.
-3. Play as normal. Open your bank and collection log once so they get read.
+3. Open your collection log once so it gets read.
+4. Press **Sync now** in the Gearbox side panel.
 
 To stop, clear the link.
 
 ## What it sends
 
-Only to the link you paste, at most once a minute:
+One snapshot of your own account, only to the link you paste:
 
-- **Your account:** name, account type, skills, quests, diaries, combat achievements, collection log, slayer task and points, prayer and spellbook unlocks, boss kill counts and best times.
-- **Your items:** gear, inventory, bank and other storage you open (seed vault, looting bag, house costume room, Group Ironman storage, and more if you use a storage plugin).
-- **What you do:** logins and XP gained, Grand Exchange trades, loot, deaths, drops and pickups, alchs, shop buys and sells, your side of player trades, and world hops.
-- **Screenshots (off unless you turn them on):** a small picture when you die, get big loot, level up or trade. Other players can be in the picture.
-- **Saved gear setups (off unless you turn them on).**
+- Display name, account type and game mode, and a hash of your account id.
+- Skills and XP, quests, achievement diaries, combat achievements and your slayer task.
+- The collection log slots you have opened.
+- Your worn gear.
 
-## On your screen
+## When
 
-- **Sync status:** shows what has been read and what to open next.
-- **Shop restock clock (off unless you turn it on):** counts down to a shop's next restock.
+- When you press **Sync now** (at most once a minute).
+- Automatically at most once an hour while you play, only if something changed. A failed sync is not retried until the next one.
+- Never in the Wilderness or on PvP worlds; it waits until you leave.
+
+Your IP address reaches that server with every upload.

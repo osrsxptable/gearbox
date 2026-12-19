@@ -2,80 +2,54 @@ package com.gearbox;
 
 import com.google.gson.Gson;
 import com.google.inject.Provides;
-import java.util.ArrayList;
+import java.awt.BasicStroke;
+import java.awt.Color;
+import java.awt.Graphics2D;
+import java.awt.RenderingHints;
+import java.awt.image.BufferedImage;
 import java.util.EnumSet;
-import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
+import java.util.Set;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.inject.Inject;
-import net.runelite.api.ChatMessageType;
 import net.runelite.api.Client;
 import net.runelite.api.GameState;
-import net.runelite.api.GrandExchangeOffer;
-import net.runelite.api.GrandExchangeOfferState;
-import net.runelite.api.Item;
-import net.runelite.api.ItemComposition;
-import net.runelite.api.ItemContainer;
-import net.runelite.api.MenuAction;
 import net.runelite.api.Player;
 import net.runelite.api.Skill;
-import net.runelite.api.Tile;
-import net.runelite.api.TileItem;
 import net.runelite.api.WorldType;
-import net.runelite.api.WorldView;
-import net.runelite.api.events.ActorDeath;
-import net.runelite.api.events.ChatMessage;
 import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.events.GameTick;
-import net.runelite.api.events.GrandExchangeOfferChanged;
-import net.runelite.api.events.ItemContainerChanged;
-import net.runelite.api.events.ItemDespawned;
-import net.runelite.api.events.ItemQuantityChanged;
-import net.runelite.api.events.ItemSpawned;
-import net.runelite.api.events.MenuOptionClicked;
 import net.runelite.api.events.ScriptPostFired;
 import net.runelite.api.events.ScriptPreFired;
-import net.runelite.api.events.StatChanged;
 import net.runelite.api.events.VarbitChanged;
-import net.runelite.api.events.WidgetClosed;
-import net.runelite.api.events.WidgetLoaded;
-import net.runelite.api.gameval.InterfaceID;
-import net.runelite.api.gameval.InventoryID;
 import net.runelite.api.gameval.VarbitID;
-import net.runelite.api.widgets.Widget;
 import net.runelite.client.callback.ClientThread;
 import net.runelite.client.config.ConfigManager;
-import net.runelite.client.config.RuneScapeProfileType;
-import net.runelite.client.eventbus.EventBus;
 import net.runelite.client.eventbus.Subscribe;
-import net.runelite.client.events.ClientShutdown;
 import net.runelite.client.events.ConfigChanged;
 import net.runelite.client.game.ItemManager;
-import net.runelite.client.game.ItemStack;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
-import net.runelite.client.plugins.loottracker.LootReceived;
-import net.runelite.client.ui.DrawManager;
-import net.runelite.client.ui.overlay.OverlayManager;
+import net.runelite.client.ui.ClientToolbar;
+import net.runelite.client.ui.NavigationButton;
 import okhttp3.OkHttpClient;
 
 @PluginDescriptor(
 	name = "Gearbox",
-	description = "Posts your account, bank, gear, progress, loot, deaths, trades and screenshots to an endpoint you set.",
-	tags = {"gear", "bank", "sync", "account", "export", "calculator", "dps", "setup", "slayer", "kc", "storage", "shop"}
+	description = "Sends your skills, quests, diaries, combat achievements, slayer task, collection log and worn gear to your link when you press Sync now and at most hourly if changed.",
+	tags = {"gear", "sync", "account", "export", "calculator", "progress"}
 )
 public class GearboxPlugin extends Plugin
 {
 	static final int LOGIN_SETTLE_TICKS = 5;
-	/** Screenshot kind for the second trade screen; the server's own "trade" kind is a different thing. */
-	static final String TRADE_SHOT = "player_trade";
-	private static final Skill[] SKILLS = skills();
-	private static final long BUILD_PERIOD_S = 60;
-	private static final EnumSet<WorldType> SKIPPED_WORLDS = EnumSet.of(WorldType.BETA_WORLD,
-		WorldType.TOURNAMENT_WORLD, WorldType.PVP_ARENA, WorldType.QUEST_SPEEDRUNNING, WorldType.NOSAVE_MODE);
+	static final long TIMER_PERIOD_MS = 60_000L;
+	/** Worlds where nothing is sent: PvP worlds, and test or temporary worlds whose data is not the real account. */
+	static final Set<WorldType> SKIPPED_WORLDS = EnumSet.of(WorldType.PVP, WorldType.HIGH_RISK, WorldType.DEADMAN,
+		WorldType.PVP_ARENA, WorldType.BETA_WORLD, WorldType.TOURNAMENT_WORLD, WorldType.QUEST_SPEEDRUNNING,
+		WorldType.NOSAVE_MODE);
 
 	@Inject
 	private Client client;
@@ -92,50 +66,29 @@ public class GearboxPlugin extends Plugin
 	@Inject
 	private ScheduledExecutorService executor;
 	@Inject
-	private DrawManager drawManager;
+	private ClientToolbar clientToolbar;
 	@Inject
 	private ConfigManager configManager;
-	@Inject
-	private EventBus eventBus;
-	@Inject
-	private OverlayManager overlayManager;
 
 	private final SnapshotBuilder builder = new SnapshotBuilder();
+	private SyncSchedule schedule;
 	private SnapshotUploader uploader;
+	private SyncPanel panel;
+	private NavigationButton navButton;
 	private ScheduledFuture<?> timer;
 	private int loginTick = -1;
-	private boolean loginSnapshotDue;
-	/** Set from the client thread and, for saved-setting changes, from the settings panel's thread. */
-	private volatile boolean changed;
-	private final OfferTracker offers = new OfferTracker();
-	private boolean freshLogin;
-	private boolean sessionOpen;
-	private String sessionHash;
-	private String sessionProfile;
-	private long sessionStartMs;
-	private final int[] xpStart = new int[SKILLS.length];
-	private final int[] xpNow = new int[SKILLS.length];
-	private final DeathTracker deaths = new DeathTracker();
-	private final DropDetector drops = new DropDetector();
-	private final PickupDetector pickups = new PickupDetector();
-	private final AlchTracker alchs = new AlchTracker();
-	private final TradeTracker trades = new TradeTracker();
-	private Screenshots shots;
-	/** No frame for this many ticks after a shot was asked for: the chat comes back and the shot is dropped. */
-	static final int SHOT_WAIT_TICKS = 2;
-	private boolean chatHidden;
-	private boolean pmsHidden;
-	private int hiddenTick = -1;
-	private int shotSeq;
-	private AccountExtras extras;
-	private final SyncStatus status = new SyncStatus();
-	private SyncStatusOverlay statusOverlay;
-	private ShopClockOverlay shopOverlay;
-	private Map<Integer, Long> invCounts;
-	private boolean shopOpen;
-	private int lastWorld;
-	private int[] hop;
-	private final int[] levels = new int[SKILLS.length];
+	private Set<WorldType> worldTypes;
+	private String message;
+	private long lastAccount;
+	/** The account that may send right now, or 0 when nothing may be sent; read by the HTTP thread. */
+	private volatile long allowedAccount;
+	/** The account of the upload started last; read by the HTTP thread. */
+	private volatile long sendingAccount;
+	/**
+	 * Bumped on shutdown, logout, account change and link edit; queued client-thread work from an older generation
+	 * does nothing.
+	 */
+	private final AtomicInteger generation = new AtomicInteger();
 
 	@Provides
 	GearboxConfig provideConfig(ConfigManager configManager)
@@ -146,51 +99,43 @@ public class GearboxPlugin extends Plugin
 	@Override
 	protected void startUp()
 	{
-		uploader = new SnapshotUploader(okHttpClient, gson, System::currentTimeMillis);
-		shots = new Screenshots(okHttpClient, System::currentTimeMillis);
-		extras = new AccountExtras(client, new ConfigSettings(configManager, config), eventBus, new SavedSetupsReader(gson),
-			() -> SyncLink.parse(config.syncLink()) != null, () -> changed = true, this::record, this::isPlaceholder);
-		statusOverlay = new SyncStatusOverlay(this, status, () -> config.syncStatus() && client.getGameState() == GameState.LOGGED_IN,
-			this::statusFooter);
-		shopOverlay = new ShopClockOverlay(this, client, config::shopRestockClock);
-		eventBus.register(extras);
-		eventBus.register(shopOverlay);
-		overlayManager.add(statusOverlay);
-		overlayManager.add(shopOverlay);
-		timer = executor.scheduleWithFixedDelay(() -> clientThread.invokeLater(this::onTimer),
-			BUILD_PERIOD_S, BUILD_PERIOD_S, TimeUnit.SECONDS);
-		if (client.getGameState() == GameState.LOGGED_IN)
+		schedule = new SyncSchedule(new SyncSchedule.Store()
 		{
-			loginTick = client.getTickCount();
-			loginSnapshotDue = true;
-			clientThread.invokeLater(() ->
+			@Override
+			public long get(String key)
 			{
-				seedOffers();
-				lastWorld = client.getWorld();
-			});
-		}
-	}
-
-	private static Skill[] skills()
-	{
-		List<Skill> out = new ArrayList<>();
-		for (Skill s : Skill.values())
-		{
-			if (!"Overall".equals(s.getName()))
-			{
-				out.add(s);
+				Long v = configManager.getConfiguration(GearboxConfig.GROUP, key, Long.class);
+				return v == null ? 0 : v;
 			}
-		}
-		return out.toArray(new Skill[0]);
-	}
 
-	private void seedOffers()
-	{
-		GrandExchangeOffer[] all = client.getGrandExchangeOffers();
-		for (int i = 0; all != null && i < all.length; i++)
+			@Override
+			public void set(String key, long value)
+			{
+				configManager.setConfiguration(GearboxConfig.GROUP, key, value);
+			}
+		});
+		uploader = new SnapshotUploader(okHttpClient, gson, System::currentTimeMillis,
+			() -> allowedAccount != 0 && allowedAccount == sendingAccount);
+		uploader.setListener(() -> later(this::refreshPanel));
+		panel = new SyncPanel(() -> later(this::syncNow));
+		navButton = NavigationButton.builder()
+			.tooltip("Gearbox")
+			.icon(icon())
+			.priority(10)
+			.panel(panel)
+			.build();
+		clientToolbar.addNavigation(navButton);
+		timer = executor.scheduleWithFixedDelay(() -> later(this::onTimer),
+			TIMER_PERIOD_MS, TIMER_PERIOD_MS, TimeUnit.MILLISECONDS);
+		later(() ->
 		{
-			offers.changed(i, all[i]);
-		}
+			if (client.getGameState() == GameState.LOGGED_IN)
+			{
+				loginTick = client.getTickCount();
+				worldTypes = EnumSet.copyOf(client.getWorldType());
+			}
+			refreshPanel();
+		});
 	}
 
 	@Override
@@ -201,26 +146,17 @@ public class GearboxPlugin extends Plugin
 			timer.cancel(false);
 			timer = null;
 		}
-		uploader.clear();
-		shots.clear();
-		eventBus.unregister(extras);
-		eventBus.unregister(shopOverlay);
-		overlayManager.remove(statusOverlay);
-		overlayManager.remove(shopOverlay);
+		clientToolbar.removeNavigation(navButton);
+		generation.incrementAndGet();
+		allowedAccount = 0;
+		uploader.setListener(() -> { });
+		uploader.cancel();
 		clientThread.invoke(() ->
 		{
-			restoreChat();
 			builder.reset();
-			extras.reset();
-			status.reset();
-			resetMoves();
-			lastWorld = 0;
 			loginTick = -1;
-			loginSnapshotDue = false;
-			changed = false;
-			sessionOpen = false;
-			deaths.reset();
-			offers.reset();
+			worldTypes = null;
+			message = null;
 		});
 	}
 
@@ -228,285 +164,81 @@ public class GearboxPlugin extends Plugin
 	public void onGameStateChanged(GameStateChanged event)
 	{
 		GameState state = event.getGameState();
-		if (state == GameState.LOGGED_IN && loginTick < 0)
+		if (state == GameState.LOGGED_IN)
 		{
-			loginTick = client.getTickCount();
-			loginSnapshotDue = true;
-			freshLogin = true;
-			lastWorld = client.getWorld();
-		}
-		else if (state == GameState.LOGGED_IN)
-		{
-			int world = client.getWorld();
-			if (lastWorld > 0 && world != lastWorld)
+			if (loginTick < 0)
 			{
-				hop = new int[]{lastWorld, world};
+				loginTick = client.getTickCount();
 			}
-			lastWorld = world;
+			Set<WorldType> now = EnumSet.copyOf(client.getWorldType());
+			if (worldTypes != null && !worldTypes.equals(now))
+			{
+				// Another kind of world (beta, PvP, seasonal...): slots read on the old one are dropped.
+				builder.collectionLog.reset();
+			}
+			worldTypes = now;
 		}
-		else if (state == GameState.HOPPING)
+		else
 		{
-			resetMoves();
+			// Hopping, loading or logged out: nothing may go out until the next tick says so.
+			disallow();
 		}
-		else if (state == GameState.LOGIN_SCREEN)
+		if (state == GameState.LOGIN_SCREEN)
 		{
-			endSession("logout");
-			resetMoves();
-			lastWorld = 0;
-			uploader.flush(false);
+			// The next login may be another account: nothing read, timed or started for this one carries over.
+			generation.incrementAndGet();
 			loginTick = -1;
-			loginSnapshotDue = false;
-			changed = false;
-			deaths.reset();
+			lastAccount = 0;
+			worldTypes = null;
 			builder.reset();
-			status.reset();
-			offers.reset();
+			schedule.loggedOut();
+			message = null;
+			refreshPanel();
 		}
 	}
 
 	@Subscribe
 	public void onGameTick(GameTick event)
 	{
-		if (loginSnapshotDue && settled())
+		long account = ready() ? client.getAccountHash() : 0;
+		if (account != 0 && lastAccount != 0 && account != lastAccount)
 		{
-			loginSettled();
+			// Another account without passing the login screen: nothing carries over.
+			generation.incrementAndGet();
+			uploader.cancel();
+			builder.reset();
+			schedule.loggedOut();
 		}
-		if (deaths.active())
+		if (account != 0)
 		{
-			Map<String, Object> death = deaths.tick(this::held, client.getVarbitValue(VarbitID.GRAVESTONE_DURATION),
-				id -> itemManager.getItemPrice(id));
-			if (death != null)
+			lastAccount = account;
+		}
+		long allowed = account != 0 && !blocked() ? account : 0;
+		if (allowed != allowedAccount)
+		{
+			allowedAccount = allowed;
+			if (allowed != sendingAccount)
 			{
-				record(death);
-			}
-		}
-		int tick = client.getTickCount();
-		if (hiddenTick >= 0 && tick - hiddenTick >= SHOT_WAIT_TICKS)
-		{
-			restoreChat();
-			shots.release();
-		}
-		for (int[] d : drops.confirm(tick))
-		{
-			record(GameEvents.move("drop", d[0], d[1]));
-		}
-		for (int[] p : pickups.confirm(tick))
-		{
-			record(GameEvents.move("pickup", p[0], p[1]));
-		}
-		if (trades.shotDue() && visible(InterfaceID.TRADECONFIRM))
-		{
-			// A tick after the second trade screen opened, so both offers and the other name are drawn.
-			shoot(TRADE_SHOT, null);
-		}
-		Map<String, Object> trade = trades.tick(tick, this::inventory);
-		if (trade != null)
-		{
-			record(trade);
-		}
-		if (hop != null && active())
-		{
-			Map<String, Object> ev = GameEvents.worldHop(hop[0], hop[1]);
-			hop = null;
-			if (ev != null)
-			{
-				record(ev);
+				uploader.cancel();
 			}
 		}
 	}
 
-	private void resetMoves()
+	private void disallow()
 	{
-		drops.clear();
-		pickups.clear();
-		trades.reset();
-		invCounts = null;
-		shopOpen = false;
-		hop = null;
-	}
-
-	private int[][] inventory()
-	{
-		ItemContainer inv = client.getItemContainer(InventoryID.INV);
-		return ItemReader.read(inv == null ? null : inv.getItems(), this::isPlaceholder);
-	}
-
-	/**
-	 * The login (or a link set mid-session) has settled. A "login" event goes out only when the session opens on
-	 * the settle tick of a fresh login: with no link yet, or on a skipped world, that moment has passed, so a later
-	 * session (link set, or a hop to a normal world) starts from then without one.
-	 */
-	private void loginSettled()
-	{
-		boolean fresh = freshLogin;
-		if (SyncLink.parse(config.syncLink()) == null)
-		{
-			freshLogin = false;
-			loginSnapshotDue = false;
-			return;
-		}
-		if (onSkippedWorld())
-		{
-			freshLogin = false;
-			return;
-		}
-		if (!readable())
-		{
-			return;
-		}
-		loginSnapshotDue = false;
-		freshLogin = false;
-		startSession(fresh);
-		queue(true);
-	}
-
-	private void startSession(boolean fresh)
-	{
-		if (!active())
-		{
-			return;
-		}
-		if (fresh)
-		{
-			record(GameEvents.of("login"));
-		}
-		for (int i = 0; i < SKILLS.length; i++)
-		{
-			xpStart[i] = client.getSkillExperience(SKILLS[i]);
-			xpNow[i] = xpStart[i];
-			levels[i] = client.getRealSkillLevel(SKILLS[i]);
-		}
-		alchs.baseline(client.getSkillExperience(Skill.MAGIC));
-		sessionHash = Long.toString(client.getAccountHash());
-		sessionProfile = profileType();
-		sessionStartMs = System.currentTimeMillis();
-		sessionOpen = true;
-	}
-
-	private void endSession(String reason)
-	{
-		if (!sessionOpen)
-		{
-			return;
-		}
-		sessionOpen = false;
-		long now = System.currentTimeMillis();
-		String[] names = new String[SKILLS.length];
-		for (int i = 0; i < SKILLS.length; i++)
-		{
-			names[i] = SKILLS[i].getName();
-		}
-		for (Map<String, Object> alch : alchs.drain())
-		{
-			uploader.event(GameEvents.stamp(alch, sessionHash, sessionProfile, now));
-		}
-		alchs.reset();
-		Map<String, Object> xp = GameEvents.xpGain(names, xpStart, xpNow);
-		if (xp != null)
-		{
-			uploader.event(GameEvents.stamp(xp, sessionHash, sessionProfile, now));
-		}
-		uploader.event(GameEvents.stamp(GameEvents.logout(now - sessionStartMs, reason), sessionHash,
-			sessionProfile, now));
-	}
-
-	private Map<String, Object> record(Map<String, Object> ev)
-	{
-		if (!active())
-		{
-			return null;
-		}
-		Map<String, Object> stamped = GameEvents.stamp(ev, Long.toString(client.getAccountHash()), profileType(),
-			System.currentTimeMillis());
-		uploader.event(stamped);
-		return stamped;
-	}
-
-	/** The game mode, the same value the snapshot sends as profile_type. */
-	private String profileType()
-	{
-		return RuneScapeProfileType.getCurrent(client).name();
-	}
-
-	private int[][] held()
-	{
-		ItemContainer inv = client.getItemContainer(InventoryID.INV);
-		ItemContainer worn = client.getItemContainer(InventoryID.WORN);
-		int[][] a = ItemReader.read(inv == null ? null : inv.getItems(), this::isPlaceholder);
-		int[][] b = ItemReader.read(worn == null ? null : worn.getItems(), this::isPlaceholder);
-		int[][] all = new int[a.length + b.length][];
-		System.arraycopy(a, 0, all, 0, a.length);
-		System.arraycopy(b, 0, all, a.length, b.length);
-		return all;
-	}
-
-	@Subscribe
-	public void onActorDeath(ActorDeath event)
-	{
-		if (event.getActor() != null && event.getActor() == client.getLocalPlayer() && active())
-		{
-			deaths.died(held(), client.getVarbitValue(VarbitID.GRAVESTONE_DURATION));
-			shoot("death", null);
-		}
-	}
-
-	@Subscribe
-	public void onLootReceived(LootReceived event)
-	{
-		if (!active() || event.getItems() == null)
-		{
-			return;
-		}
-		List<int[]> items = new ArrayList<>();
-		for (ItemStack it : event.getItems())
-		{
-			if (it.getId() > 0 && it.getQuantity() > 0)
-			{
-				items.add(new int[]{it.getId(), it.getQuantity()});
-			}
-		}
-		if (!items.isEmpty())
-		{
-			String type = event.getType() == null ? null : event.getType().name();
-			Map<String, Object> ev = record(GameEvents.loot(type, event.getName(), items.toArray(new int[0][]),
-				itemManager::getItemPrice));
-			if (ev != null && ((Number) ev.get("value")).longValue() >= config.screenshotLootValue())
-			{
-				shoot("loot", (String) ev.get("event_id"));
-			}
-		}
-	}
-
-	@Subscribe
-	public void onGrandExchangeOfferChanged(GrandExchangeOfferChanged event)
-	{
-		GrandExchangeOffer offer = event.getOffer();
-		// Tracked with or without a link, so the first fill after a link is set mid-session is not taken as the
-		// starting point; record() sends nothing without a link.
-		if (offer == null || offer.getState() == GrandExchangeOfferState.EMPTY && client.getGameState() != GameState.LOGGED_IN)
-		{
-			return;
-		}
-		Map<String, Object> trade = offers.changed(event.getSlot(), offer);
-		if (trade != null)
-		{
-			record(trade);
-		}
-		changed = true;
+		allowedAccount = 0;
+		uploader.cancel();
 	}
 
 	@Subscribe
 	public void onScriptPreFired(ScriptPreFired event)
 	{
 		if (event.getScriptId() != CollectionLog.DRAW_SCRIPT || event.getScriptEvent() == null
-			|| client.getGameState() != GameState.LOGGED_IN || SyncLink.parse(config.syncLink()) == null)
+			|| client.getGameState() != GameState.LOGGED_IN || link() == null || logExcluded(client.getWorldType()))
 		{
 			return;
 		}
-		if (builder.collectionLog.slot(SnapshotBuilder.otherPlayersLog(client), event.getScriptEvent().getArguments()))
-		{
-			changed = true;
-		}
+		builder.collectionLog.slot(SnapshotBuilder.otherPlayersLog(client), event.getScriptEvent().getArguments());
 	}
 
 	@Subscribe
@@ -519,227 +251,12 @@ public class GearboxPlugin extends Plugin
 	}
 
 	@Subscribe
-	public void onItemContainerChanged(ItemContainerChanged event)
-	{
-		int id = event.getContainerId();
-		if (SyncLink.parse(config.syncLink()) == null)
-		{
-			return;
-		}
-		if (SnapshotBuilder.tracked(id) && event.getItemContainer() != null)
-		{
-			builder.containerChanged(id, ItemReader.read(event.getItemContainer().getItems(), this::isPlaceholder),
-				System.currentTimeMillis());
-		}
-		if (id == InventoryID.INV || id == InventoryID.WORN)
-		{
-			deaths.containerChanged();
-		}
-		if (id == InventoryID.INV && event.getItemContainer() != null)
-		{
-			inventoryChanged(event.getItemContainer());
-		}
-		changed = true;
-	}
-
-	private void inventoryChanged(ItemContainer inv)
-	{
-		for (int slot = 0; slot < 28; slot++)
-		{
-			Item item = inv.getItem(slot);
-			drops.inventory(slot, item == null ? -1 : item.getId(), item == null ? 0 : item.getQuantity());
-		}
-		Map<Integer, Long> now = ItemReader.counts(ItemReader.read(inv.getItems(), this::isPlaceholder));
-		Map<Integer, Long> before = invCounts;
-		invCounts = now;
-		if (before == null || !active())
-		{
-			return;
-		}
-		Map<Integer, Long> delta = ItemReader.delta(before, now);
-		for (Map.Entry<Integer, Long> e : delta.entrySet())
-		{
-			pickups.gained(e.getKey(), e.getValue());
-		}
-		if (shopOpen)
-		{
-			Map<String, Object> store = StoreTracker.fromChange(delta);
-			if (store != null)
-			{
-				record(store);
-			}
-		}
-	}
-
-	@Subscribe
-	public void onMenuOptionClicked(MenuOptionClicked event)
-	{
-		if (!active())
-		{
-			return;
-		}
-		String option = event.getMenuOption();
-		int tick = client.getTickCount();
-		MenuAction action = event.getMenuAction();
-		if ("Drop".equals(option) && event.getParam1() == InterfaceID.Inventory.ITEMS)
-		{
-			ItemContainer inv = client.getItemContainer(InventoryID.INV);
-			Item item = inv == null ? null : inv.getItem(event.getParam0());
-			if (item != null && item.getId() == event.getItemId() && item.getQuantity() > 0)
-			{
-				drops.clicked(event.getParam0(), item.getId(), item.getQuantity(), tick);
-			}
-			return;
-		}
-		if ("Take".equals(option) && groundItemOption(action)
-			|| action == MenuAction.WIDGET_TARGET_ON_GROUND_ITEM && event.getMenuTarget() != null
-			&& event.getMenuTarget().contains("Telekinetic Grab"))
-		{
-			pickups.clicked(event.getId(), tick);
-			return;
-		}
-		String spell = AlchTracker.spell(option, event.getMenuTarget());
-		if (spell != null)
-		{
-			int itemId = event.getItemId();
-			if (itemId <= 0 && event.getWidget() != null)
-			{
-				itemId = event.getWidget().getItemId();
-			}
-			if (itemId > 0)
-			{
-				ItemComposition comp = itemManager.getItemComposition(itemManager.canonicalize(itemId));
-				alchs.prepare(itemId, spell, AlchTracker.coins(spell, comp.getPrice(), comp.getHaPrice()), tick);
-			}
-		}
-	}
-
-	private static boolean groundItemOption(MenuAction a)
-	{
-		return a == MenuAction.GROUND_ITEM_FIRST_OPTION || a == MenuAction.GROUND_ITEM_SECOND_OPTION
-			|| a == MenuAction.GROUND_ITEM_THIRD_OPTION || a == MenuAction.GROUND_ITEM_FOURTH_OPTION
-			|| a == MenuAction.GROUND_ITEM_FIFTH_OPTION;
-	}
-
-	private boolean onOwnTile(Tile tile)
-	{
-		Player player = client.getLocalPlayer();
-		return tile != null && player != null && tile.getLocalLocation().getWorldView() == WorldView.TOPLEVEL
-			&& tile.getWorldLocation().equals(player.getWorldLocation());
-	}
-
-	@Subscribe
-	public void onItemSpawned(ItemSpawned event)
-	{
-		TileItem item = event.getItem();
-		if (item != null && item.getOwnership() == TileItem.OWNERSHIP_SELF && onOwnTile(event.getTile()))
-		{
-			drops.ground(item.getId(), item.getQuantity(), client.getTickCount());
-		}
-	}
-
-	@Subscribe
-	public void onItemQuantityChanged(ItemQuantityChanged event)
-	{
-		TileItem item = event.getItem();
-		int change = event.getNewQuantity() - event.getOldQuantity();
-		if (item == null)
-		{
-			return;
-		}
-		if (change > 0 && item.getOwnership() == TileItem.OWNERSHIP_SELF && onOwnTile(event.getTile()))
-		{
-			drops.ground(item.getId(), change, client.getTickCount());
-		}
-		else if (change < 0)
-		{
-			pickups.removed(item.getId(), -change, client.getTickCount());
-		}
-	}
-
-	@Subscribe
-	public void onItemDespawned(ItemDespawned event)
-	{
-		if (event.getItem() != null)
-		{
-			pickups.removed(event.getItem().getId(), event.getItem().getQuantity(), client.getTickCount());
-		}
-	}
-
-	@Subscribe
-	public void onWidgetLoaded(WidgetLoaded event)
-	{
-		if (event.getGroupId() == InterfaceID.SHOPMAIN)
-		{
-			shopOpen = true;
-		}
-		else if (event.getGroupId() == InterfaceID.TRADECONFIRM && active())
-		{
-			ItemContainer offer = client.getItemContainer(InventoryID.TRADEOFFER);
-			trades.confirmOpened(ItemReader.read(offer == null ? null : offer.getItems(), this::isPlaceholder), inventory());
-		}
-	}
-
-	@Subscribe
-	public void onChatMessage(ChatMessage event)
-	{
-		if (event.getType() == ChatMessageType.TRADE && TradeTracker.ACCEPTED.equals(event.getMessage()))
-		{
-			trades.accepted(client.getTickCount());
-		}
-	}
-
-	@Subscribe
-	public void onStatChanged(StatChanged event)
-	{
-		if (event.getSkill() == Skill.MAGIC)
-		{
-			alchs.magicXp(event.getXp(), client.getTickCount());
-		}
-		if (sessionOpen)
-		{
-			for (int i = 0; i < SKILLS.length; i++)
-			{
-				if (SKILLS[i] == event.getSkill())
-				{
-					xpNow[i] = event.getXp();
-					int level = client.getRealSkillLevel(SKILLS[i]);
-					if (levels[i] > 0 && level > levels[i])
-					{
-						shoot("level", null);
-					}
-					levels[i] = Math.max(levels[i], level);
-				}
-			}
-		}
-		changed = true;
-	}
-
-	@Subscribe
 	public void onVarbitChanged(VarbitChanged event)
 	{
 		if (event.getVarbitId() == VarbitID.COLLECTION_POH_HOST_BOOK_OPEN && event.getValue() != 0)
 		{
 			// Another player's log is opening: slots drawn just before the flag flipped may be theirs.
 			builder.collectionLog.reset();
-		}
-		changed = true;
-	}
-
-	@Subscribe
-	public void onWidgetClosed(WidgetClosed event)
-	{
-		if (event.getGroupId() == InterfaceID.BANKMAIN && event.isUnload())
-		{
-			clientThread.invokeLater(() -> queue(true));
-		}
-		else if (event.getGroupId() == InterfaceID.SHOPMAIN)
-		{
-			shopOpen = false;
-		}
-		else if (event.getGroupId() == InterfaceID.TRADECONFIRM)
-		{
-			clientThread.invokeAtTickEnd(trades::closed);
 		}
 	}
 
@@ -748,101 +265,190 @@ public class GearboxPlugin extends Plugin
 	{
 		if (GearboxConfig.GROUP.equals(event.getGroup()) && GearboxConfig.SYNC_LINK.equals(event.getKey()))
 		{
-			clientThread.invokeLater(() ->
+			// The saved send times stay: a new link never allows an earlier send.
+			generation.incrementAndGet();
+			uploader.clear();
+			later(() ->
 			{
-				uploader.clear();
-				shots.clear();
-				builder.reset();
-				extras.reset();
-				status.reset();
-				if (loginTick >= 0)
-				{
-					loginSnapshotDue = true;
-				}
+				message = null;
+				refreshPanel();
 			});
 		}
 	}
 
-	@Subscribe
-	public void onClientShutdown(ClientShutdown event)
-	{
-		CompletableFuture<Void> done = new CompletableFuture<>();
-		clientThread.invoke(() ->
-		{
-			if (settled())
-			{
-				for (int i = 0; i < SKILLS.length; i++)
-				{
-					xpNow[i] = client.getSkillExperience(SKILLS[i]);
-				}
-				endSession("client_close");
-				queue(false);
-			}
-			uploader.flush(true).whenComplete((v, e) -> done.complete(null));
-		});
-		event.waitFor(done);
-	}
-
+	/** Every minute: counts play time and runs the hourly check when due. Nothing is retried. */
 	private void onTimer()
 	{
-		// Sums wait through a hop or load (record() drops events while not active); logout sends them otherwise.
-		if (active())
+		SyncLink link = link();
+		if (link != null && !uploader.refused(link) && ready())
 		{
-			for (Map<String, Object> alch : alchs.drain())
+			schedule.played(TIMER_PERIOD_MS);
+			long account = client.getAccountHash();
+			long now = System.currentTimeMillis();
+			if (!blocked() && schedule.autoDue(account, now))
 			{
-				record(alch);
+				sync(false);
 			}
 		}
-		if (changed && !loginSnapshotDue && settled())
-		{
-			queue(false);
-		}
-		uploader.tick();
+		refreshPanel();
 	}
 
-	private void queue(boolean send)
+	/** The "Sync now" button. Client thread. */
+	private void syncNow()
 	{
-		SyncLink link = SyncLink.parse(config.syncLink());
-		if (link == null || !settled() || !readable())
+		long now = System.currentTimeMillis();
+		long account = client.getAccountHash();
+		if (link() == null)
+		{
+			message = "Paste your Sync link in the Gearbox settings first.";
+		}
+		else if (!ready())
+		{
+			message = "Log in first.";
+		}
+		else if (blocked())
+		{
+			message = "Nothing is sent in the Wilderness or on PvP worlds.";
+		}
+		else if (schedule.manualWaitMs(account, now) > 0)
+		{
+			message = "Wait " + ((schedule.manualWaitMs(account, now) + 999) / 1000) + " s before syncing again.";
+		}
+		else
+		{
+			sync(true);
+		}
+		refreshPanel();
+	}
+
+	/** Builds and sends one snapshot; null when the gear could not be read yet. */
+	private SnapshotUploader.Result sync(boolean manual)
+	{
+		int gen = generation.get();
+		Map<String, Object> snapshot = builder.build(client, this::isPlaceholder, System.currentTimeMillis());
+		if (gen != generation.get())
+		{
+			// Shut down, logged out or the link changed while it was being built: nothing is sent.
+			return null;
+		}
+		if (snapshot == null)
+		{
+			if (manual)
+			{
+				message = "Your gear is not readable yet. Try again in a moment.";
+			}
+			return null;
+		}
+		long account = client.getAccountHash();
+		allowedAccount = account;
+		sendingAccount = account;
+		// The cooldowns start when the request really leaves, on the HTTP thread (saved settings only).
+		Runnable leaving = manual
+			? () -> schedule.manualUsed(account, System.currentTimeMillis())
+			: () -> schedule.checked(account, System.currentTimeMillis());
+		SnapshotUploader.Result result = uploader.send(account, link(), snapshot, leaving);
+		if (!manual && result == SnapshotUploader.Result.UNCHANGED)
+		{
+			// Nothing to send: the next automatic check is an hour away.
+			schedule.checked(account, System.currentTimeMillis());
+		}
+		if (manual)
+		{
+			switch (result)
+			{
+				case SENT:
+					// The last-sync line shows the result once the answer comes.
+					message = null;
+					break;
+				case UNCHANGED:
+					message = "Nothing changed since the last sync.";
+					break;
+				case BUSY:
+					message = "The last sync is still running.";
+					break;
+				default:
+					message = "The server refused this link. Check it in the settings.";
+					break;
+			}
+		}
+		return result;
+	}
+
+	private void refreshPanel()
+	{
+		if (panel == null || uploader == null)
 		{
 			return;
 		}
-		changed = false;
-		Map<String, Object> snapshot = builder.build(client, this::isPlaceholder, id -> itemManager.getItemPrice(id),
+		SyncLink link = link();
+		long[] last = ready() ? uploader.lastResults(client.getAccountHash()) : new long[]{0, 0};
+		String lastText = SyncStatus.footer(link != null, uploader.refused(link), last[0], last[1],
 			System.currentTimeMillis());
-		extras.addTo(snapshot, id -> itemManager.getItemPrice(id));
-		status.built(snapshot.keySet());
-		uploader.offer(link, snapshot, send);
+		String autoText = null;
+		String nextText = null;
+		if (link != null && ready())
+		{
+			long left = schedule.autoLeftMs(client.getAccountHash(), System.currentTimeMillis());
+			autoText = blocked() ? "Paused in the Wilderness and on PvP worlds."
+				: "Next automatic check in about " + Math.max(1, (left + 59_999L) / 60_000L) + " min.";
+			nextText = SyncStatus.nextStep(builder.collectionLog.seen());
+		}
+		panel.show(message, lastText, autoText, nextText);
 	}
 
-	private String statusFooter()
+	/** Queues work on the client thread that is dropped if the generation moved on before it runs. */
+	private void later(Runnable task)
 	{
-		SyncLink link = SyncLink.parse(config.syncLink());
-		long[] last = uploader.lastResults();
-		return SyncStatus.footer(link != null, uploader.refused(link), last[0], last[1], System.currentTimeMillis());
+		int gen = generation.get();
+		clientThread.invokeLater(() ->
+		{
+			if (gen == generation.get())
+			{
+				task.run();
+			}
+		});
 	}
 
-	private boolean active()
+	private SyncLink link()
 	{
-		return SyncLink.parse(config.syncLink()) != null && settled() && readable();
+		return SyncLink.parse(config.syncLink());
 	}
 
-	private boolean settled()
-	{
-		return loginTick >= 0 && client.getTickCount() - loginTick >= LOGIN_SETTLE_TICKS
-			&& client.getRealSkillLevel(Skill.HITPOINTS) > 0;
-	}
-
-	private boolean readable()
+	/** Logged in, settled after login, with a readable player and account. */
+	private boolean ready()
 	{
 		Player player = client.getLocalPlayer();
-		return client.getGameState() == GameState.LOGGED_IN && player != null && player.getName() != null
-			&& !onSkippedWorld();
+		return loginTick >= 0 && client.getTickCount() - loginTick >= LOGIN_SETTLE_TICKS
+			&& client.getGameState() == GameState.LOGGED_IN && client.getRealSkillLevel(Skill.HITPOINTS) > 0
+			&& player != null && player.getName() != null && client.getAccountHash() != -1
+			&& client.getAccountHash() != 0;
 	}
 
-	private boolean onSkippedWorld()
+	private boolean blocked()
 	{
-		for (WorldType type : client.getWorldType())
+		return blocked(client.getWorldType(), client.getVarbitValue(VarbitID.INSIDE_WILDERNESS));
+	}
+
+	/** True in the Wilderness, on a PvP world, or on a world whose data is not the real account. */
+	static boolean blocked(Set<WorldType> worldTypes, int insideWilderness)
+	{
+		return insideWilderness != 0 || worldExcluded(worldTypes);
+	}
+
+	/** Collection log slots are read only on normal worlds: never on excluded or seasonal ones. */
+	static boolean logExcluded(Set<WorldType> worldTypes)
+	{
+		return worldExcluded(worldTypes) || worldTypes.contains(WorldType.SEASONAL);
+	}
+
+	/** PvP worlds and test or temporary worlds: nothing is sent. */
+	static boolean worldExcluded(Set<WorldType> worldTypes)
+	{
+		if (worldTypes == null)
+		{
+			return true;
+		}
+		for (WorldType type : worldTypes)
 		{
 			if (SKIPPED_WORLDS.contains(type))
 			{
@@ -852,79 +458,28 @@ public class GearboxPlugin extends Plugin
 		return false;
 	}
 
-	/** One screenshot for an event, if allowed; the chat and private messages are hidden for that frame. */
-	private void shoot(String kind, String eventId)
-	{
-		SyncLink link = SyncLink.parse(config.syncLink());
-		if (!config.screenshots() || link == null || Screenshots.target(link) == null || uploader.refused(link)
-			|| shots.refused(link) || !active() || visible(InterfaceID.BANKPIN_KEYPAD)
-			|| !shots.reserve(config.screenshotsPerHour()))
-		{
-			return;
-		}
-		String hash = Long.toString(client.getAccountHash());
-		chatHidden = hide(InterfaceID.Chatbox.CHATAREA);
-		pmsHidden = hide(InterfaceID.PmChat.CONTAINER);
-		hiddenTick = client.getTickCount();
-		int seq = ++shotSeq;
-		drawManager.requestNextFrameListener(frame -> clientThread.invoke(() ->
-		{
-			if (seq != shotSeq || hiddenTick < 0)
-			{
-				// The wait ran out and the chat is back on screen: this frame is not sent.
-				return;
-			}
-			if (visible(InterfaceID.BANKPIN_KEYPAD))
-			{
-				// The keypad opened between the request and this frame: never send it.
-				restoreChat();
-				shots.release();
-				return;
-			}
-			restoreChat();
-			executor.execute(() -> shots.upload(link, kind, hash, eventId, Screenshots.jpeg(frame)));
-		}));
-	}
-
-	/** Shows the chat and private messages again after a shot, or when the frame never came. */
-	private void restoreChat()
-	{
-		unhide(chatHidden, InterfaceID.Chatbox.CHATAREA);
-		unhide(pmsHidden, InterfaceID.PmChat.CONTAINER);
-		chatHidden = false;
-		pmsHidden = false;
-		hiddenTick = -1;
-	}
-
-	/** True while the interface is open and shown; the bank PIN keypad is never shot. */
-	private boolean visible(int group)
-	{
-		Widget w = client.getWidget(group, 0);
-		return w != null && !w.isHidden();
-	}
-
-	private boolean hide(int component)
-	{
-		Widget w = client.getWidget(component);
-		if (w == null || w.isHidden())
-		{
-			return false;
-		}
-		w.setHidden(true);
-		return true;
-	}
-
-	private void unhide(boolean was, int component)
-	{
-		Widget w = was ? client.getWidget(component) : null;
-		if (w != null)
-		{
-			w.setHidden(false);
-		}
-	}
-
 	private boolean isPlaceholder(int itemId)
 	{
 		return itemManager.getItemComposition(itemId).getPlaceholderTemplateId() != -1;
+	}
+
+	/** A small drawn icon for the side panel button, so the plugin ships no image file. */
+	private static BufferedImage icon()
+	{
+		BufferedImage img = new BufferedImage(16, 16, BufferedImage.TYPE_INT_ARGB);
+		Graphics2D g = img.createGraphics();
+		g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+		g.setColor(new Color(220, 170, 60));
+		g.setStroke(new BasicStroke(2f));
+		g.drawOval(3, 3, 10, 10);
+		for (int i = 0; i < 8; i++)
+		{
+			double a = Math.PI / 4 * i;
+			g.drawLine((int) Math.round(8 + 5 * Math.cos(a)), (int) Math.round(8 + 5 * Math.sin(a)),
+				(int) Math.round(8 + 7 * Math.cos(a)), (int) Math.round(8 + 7 * Math.sin(a)));
+		}
+		g.fillOval(6, 6, 4, 4);
+		g.dispose();
+		return img;
 	}
 }

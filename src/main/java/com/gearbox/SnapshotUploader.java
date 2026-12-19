@@ -5,13 +5,9 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.ArrayDeque;
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.List;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 import lombok.extern.slf4j.Slf4j;
 import okhttp3.Call;
@@ -21,142 +17,187 @@ import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
+import okio.BufferedSink;
 
+/**
+ * Posts one snapshot when asked, once, with no retry of any kind: a failed upload waits for the next press or the
+ * next hourly check. A snapshot equal to the last one the server accepted is not sent.
+ */
 @Slf4j
 class SnapshotUploader
 {
-	static final long MIN_GAP_MS = 60_000L;
-	static final long MAX_BACKOFF_MS = 30 * 60_000L;
-	static final int MAX_EVENTS = 100;
-	static final int MAX_ACCOUNTS = 4;
-	private static final long MAX_RETRY_AFTER_MS = 60 * 60_000L;
+	enum Result
+	{
+		/** The upload started. */
+		SENT,
+		/** Same as the last accepted snapshot: nothing to send. */
+		UNCHANGED,
+		/** An upload is still waiting for its answer. */
+		BUSY,
+		/** No link, or the server refused this link. */
+		REFUSED,
+	}
+
 	private static final MediaType JSON = MediaType.parse("application/json; charset=utf-8");
 
 	private final OkHttpClient http;
 	private final Gson gson;
 	private final LongSupplier clock;
 
-	private SyncLink pendingLink;
-	private Map<String, Object> pending;
-	/**
-	 * Last snapshot and link per account (account hash plus game mode), so an account's events always ride with its
-	 * own snapshot. One character has the same hash in the main game, Leagues, Deadman and other modes.
-	 */
-	private final LinkedHashMap<Object, Object[]> lastByAccount = new LinkedHashMap<Object, Object[]>(8, 0.75f, true)
+	static final int MAX_ACCOUNTS = 8;
+
+	/** Per account: the last accepted snapshot's digest and the last results. */
+	private static final class AccountState
+	{
+		String lastAccepted;
+		long lastOkMs;
+		long lastFailMs;
+	}
+
+	private final Map<Long, AccountState> accounts = new LinkedHashMap<Long, AccountState>(8, 0.75f, true)
 	{
 		@Override
-		protected boolean removeEldestEntry(Map.Entry<Object, Object[]> eldest)
+		protected boolean removeEldestEntry(Map.Entry<Long, AccountState> eldest)
 		{
 			return size() > MAX_ACCOUNTS;
 		}
 	};
-	private final ArrayDeque<Map<String, Object>> events = new ArrayDeque<>();
-	private boolean due;
-	private boolean inFlight;
-	private long nextAllowedMs;
-	private long backoffMs = MIN_GAP_MS;
-	/** Per-account wait after a 409 (a held account), so it does not hold back other accounts. */
-	private final Map<Object, Long> heldUntil = new HashMap<>();
-	private String lastAccepted;
+	private Call inFlight;
+	/** Bumped by {@link #cancel()}: answers and requests of an older generation change nothing and never leave. */
+	private int generation;
 	private SyncLink refusedLink;
-	private long lastOkMs;
-	private long lastFailMs;
-	private CompletableFuture<Void> answer = CompletableFuture.completedFuture(null);
-	/** Client close: the bodies still to send in turn, and the future that completes after the last one. */
-	private CompletableFuture<Void> drain;
-	private int drainLeft;
+	private Runnable listener = () -> { };
 
-	SnapshotUploader(OkHttpClient http, Gson gson, LongSupplier clock)
+	/**
+	 * @param allowed asked on the HTTP thread just before the request goes out; false cancels it (for example the
+	 *                player has entered the Wilderness or logged out since the send was started). When it goes out,
+	 *                the send's "leaving" action runs there, so cooldowns start when the request really leaves.
+	 */
+	SnapshotUploader(OkHttpClient http, Gson gson, LongSupplier clock, BooleanSupplier allowed)
 	{
-		this.http = http;
+		this.http = http.newBuilder()
+			.retryOnConnectionFailure(false)
+			.addInterceptor(chain ->
+			{
+				Request request = chain.request();
+				Ticket ticket = request.tag(Ticket.class);
+				if (ticket == null || !current(ticket.generation) || !allowed.getAsBoolean())
+				{
+					throw new IOException("Sync cancelled: not allowed here");
+				}
+				ticket.leaving.run();
+				return chain.proceed(request);
+			})
+			.build();
 		this.gson = gson;
 		this.clock = clock;
 	}
 
-	synchronized void offer(SyncLink link, Map<String, Object> snapshot, boolean send)
+	/** Called on the HTTP thread after each answer. */
+	synchronized void setListener(Runnable listener)
 	{
-		pendingLink = link;
-		pending = snapshot;
-		Object key = keyOf(snapshot);
-		if (key != null)
+		this.listener = listener;
+	}
+
+	/** What a request carries to the interceptor. */
+	private static final class Ticket
+	{
+		final int generation;
+		final Runnable leaving;
+
+		Ticket(int generation, Runnable leaving)
 		{
-			lastByAccount.put(key, new Object[]{link, snapshot});
+			this.generation = generation;
+			this.leaving = leaving;
 		}
-		due = due || send;
-		trySend(false);
 	}
 
-	synchronized void event(Map<String, Object> ev)
+	private synchronized boolean current(int gen)
 	{
-		if (events.size() >= MAX_EVENTS)
-		{
-			events.removeFirst();
-		}
-		events.addLast(ev);
+		return gen == generation;
 	}
 
-	synchronized int eventCount()
+	private AccountState state(long account)
 	{
-		return events.size();
-	}
-
-	synchronized List<Map<String, Object>> queued()
-	{
-		return new ArrayList<>(events);
+		return accounts.computeIfAbsent(account, k -> new AccountState());
 	}
 
 	/**
-	 * Sends what is due. With ignoreGap (client close) it skips the one-minute gap and sends one body per account
-	 * and game mode in turn, up to {@link #MAX_ACCOUNTS} + 1 bodies, stopping at the first failure; held accounts
-	 * (409) still wait. The future completes when the last answer arrives.
+	 * Starts one upload of this account's snapshot, unless it is unchanged or one is still running.
+	 *
+	 * @param leaving runs on the HTTP thread at the moment the request leaves, never if it is cancelled first
 	 */
-	synchronized CompletableFuture<Void> flush(boolean ignoreGap)
+	synchronized Result send(long account, SyncLink link, Map<String, Object> snapshot, Runnable leaving)
 	{
-		due = pending != null || !events.isEmpty();
-		if (!ignoreGap)
+		if (link == null || link.equals(refusedLink))
 		{
-			trySend(false);
-			return inFlight ? answer : CompletableFuture.completedFuture(null);
+			return Result.REFUSED;
 		}
-		CompletableFuture<Void> f = drain != null ? drain : new CompletableFuture<>();
-		drain = f;
-		drainLeft = MAX_ACCOUNTS + 1;
-		continueDrain();
-		if (!inFlight)
+		final String digest = digest(link, snapshot);
+		if (digest.equals(state(account).lastAccepted))
 		{
-			drain = null;
-			f.complete(null);
+			return Result.UNCHANGED;
 		}
-		return f;
+		if (inFlight != null)
+		{
+			return Result.BUSY;
+		}
+		Map<String, Object> body = new LinkedHashMap<>();
+		if (link.token != null)
+		{
+			body.put("token", link.token);
+		}
+		body.put("snapshot", snapshot);
+		Request request = new Request.Builder()
+			.url(link.target)
+			.header("Accept", "application/json")
+			.post(new OneShotBody(gson.toJson(body).getBytes(StandardCharsets.UTF_8)))
+			.tag(Ticket.class, new Ticket(generation, leaving))
+			.build();
+		final int gen = generation;
+		Call call = http.newCall(request);
+		inFlight = call;
+		call.enqueue(new Callback()
+		{
+			@Override
+			public void onFailure(Call c, IOException e)
+			{
+				log.debug("Account sync upload failed", e);
+				answered(c, gen, account, link, digest, -1);
+			}
+
+			@Override
+			public void onResponse(Call c, Response response)
+			{
+				try (Response r = response)
+				{
+					answered(c, gen, account, link, digest, r.code());
+				}
+			}
+		});
+		return Result.SENT;
 	}
 
-	private void continueDrain()
+	/**
+	 * Cancels a running upload (logout, account change, link edit, entering an excluded area, shutdown). Its answer,
+	 * if one still comes, changes nothing.
+	 */
+	synchronized void cancel()
 	{
-		while (drainLeft > 0 && !inFlight)
+		generation++;
+		if (inFlight != null)
 		{
-			drainLeft--;
-			trySend(true);
+			inFlight.cancel();
+			inFlight = null;
 		}
 	}
 
-	synchronized void tick()
-	{
-		trySend(false);
-	}
-
+	/** Forgets the last accepted snapshot and a refused link (the link was changed). */
 	synchronized void clear()
 	{
-		pending = null;
-		pendingLink = null;
-		due = false;
-		lastAccepted = null;
-		lastByAccount.clear();
-		events.clear();
-		heldUntil.clear();
-		// A link saved again (or a new one) gets a fresh try after a 403.
+		cancel();
+		accounts.clear();
 		refusedLink = null;
-		lastOkMs = 0;
-		lastFailMs = 0;
 	}
 
 	/** True when the server refused this link (403); nothing more is sent to it until {@link #clear()}. */
@@ -165,268 +206,68 @@ class SnapshotUploader
 		return link != null && link.equals(refusedLink);
 	}
 
-		synchronized boolean idle()
+	synchronized boolean idle()
 	{
-		return !inFlight;
+		return inFlight == null;
 	}
 
-	/** {last accepted upload, last failed upload}, epoch ms, 0 for never; for the status box. */
-	synchronized long[] lastResults()
+	/** This account's {last accepted upload, last failed upload}, epoch ms, 0 for never. */
+	synchronized long[] lastResults(long account)
 	{
-		return new long[]{lastOkMs, lastFailMs};
+		AccountState st = accounts.get(account);
+		return st == null ? new long[]{0, 0} : new long[]{st.lastOkMs, st.lastFailMs};
 	}
 
-	synchronized boolean hasPending()
+	private void answered(Call call, int gen, long account, SyncLink link, String digest, int code)
 	{
-		return pending != null && due;
-	}
-
-	private void trySend(boolean ignoreGap)
-	{
-		long now = clock.getAsLong();
-		if (inFlight || !ignoreGap && now < nextAllowedMs)
-		{
-			return;
-		}
-		events.removeIf(ev -> ev.get("account_hash") == null);
-		heldUntil.values().removeIf(until -> until <= now);
-		// The account with the oldest queued event goes first, so no account or game mode waits behind a busy one
-		// (an account switch inside the gap, then an active session). With no events, a due pending snapshot goes.
-		// One body never mixes accounts, and an account held by a 409 waits on its own.
-		Object pendingKey = pending == null ? null : keyOf(pending);
-		Object pick = null;
-		boolean sendPending = false;
-		for (Map<String, Object> ev : events)
-		{
-			Object k = eventKey(ev);
-			if (!heldUntil.containsKey(k) && (k.equals(pendingKey) || lastByAccount.containsKey(k)))
-			{
-				pick = k;
-				sendPending = k.equals(pendingKey);
-				break;
-			}
-		}
-		if (pick == null)
-		{
-			if (pending == null || !due || pendingKey != null && heldUntil.containsKey(pendingKey))
-			{
-				return;
-			}
-			sendPending = true;
-		}
-		final SyncLink link;
-		final Map<String, Object> sent;
-		if (sendPending)
-		{
-			link = pendingLink;
-			sent = pending;
-		}
-		else
-		{
-			Object[] carrier = lastByAccount.get(pick);
-			link = (SyncLink) carrier[0];
-			@SuppressWarnings("unchecked")
-			Map<String, Object> snap = (Map<String, Object>) carrier[1];
-			sent = snap;
-		}
-		Object sentKey = keyOf(sent);
-		if (link == null || link.equals(refusedLink))
-		{
-			if (sent == pending)
-			{
-				pending = null;
-				due = false;
-			}
-			if (sentKey != null)
-			{
-				lastByAccount.remove(sentKey);
-				events.removeIf(ev -> sentKey.equals(eventKey(ev)));
-			}
-			return;
-		}
-		final String digest = digest(link, sent);
-		final List<Map<String, Object>> carried = eventsFor(sent);
-		if (digest.equals(lastAccepted) && carried.isEmpty())
-		{
-			pending = null;
-			due = false;
-			return;
-		}
-		Map<String, Object> body = new LinkedHashMap<>();
-		if (link.token != null)
-		{
-			body.put("token", link.token);
-		}
-		body.put("snapshot", sent);
-		if (!carried.isEmpty())
-		{
-			body.put("events", carried);
-		}
-		Request request = new Request.Builder()
-			.url(link.target)
-			.header("Accept", "application/json")
-			.post(RequestBody.create(JSON, gson.toJson(body)))
-			.build();
-		inFlight = true;
-		answer = new CompletableFuture<>();
-		http.newCall(request).enqueue(new Callback()
-		{
-			@Override
-			public void onFailure(Call call, IOException e)
-			{
-				log.debug("Account sync upload failed", e);
-				answered(sent, carried, link, digest, -1, null);
-			}
-
-			@Override
-			public void onResponse(Call call, Response response)
-			{
-				try (Response r = response)
-				{
-					answered(sent, carried, link, digest, r.code(), r.header("Retry-After"));
-				}
-			}
-		});
-	}
-
-	/** The account key of a snapshot: account hash plus game mode (profile_type), or null without a hash. */
-	private static Object keyOf(Map<String, Object> snapshot)
-	{
-		Object account = snapshot.get("account");
-		if (!(account instanceof Map))
-		{
-			return null;
-		}
-		Object hash = ((Map<?, ?>) account).get("account_hash");
-		return hash == null ? null : hash + "|" + ((Map<?, ?>) account).get("profile_type");
-	}
-
-	/** The account key of an event, matching {@link #keyOf} for a snapshot of the same account and game mode. */
-	private static Object eventKey(Map<String, Object> ev)
-	{
-		Object hash = ev.get("account_hash");
-		return hash == null ? null : hash + "|" + ev.get("profile_type");
-	}
-
-	private boolean hasEventsFor(Object key)
-	{
-		return key != null && events.stream().anyMatch(ev -> key.equals(eventKey(ev)));
-	}
-
-	/** This snapshot's account's events, oldest first; other accounts' events stay queued. */
-	private List<Map<String, Object>> eventsFor(Map<String, Object> snapshot)
-	{
-		Object key = keyOf(snapshot);
-		List<Map<String, Object>> out = new ArrayList<>();
-		for (Map<String, Object> ev : events)
-		{
-			if (key != null && key.equals(eventKey(ev)))
-			{
-				out.add(ev);
-			}
-		}
-		return out;
-	}
-
-	private void answered(Map<String, Object> sent, List<Map<String, Object>> carried, SyncLink link, String digest,
-		int code, String retryAfter)
-	{
-		CompletableFuture<Void> done;
-		CompletableFuture<Void> drained = null;
+		Runnable after;
 		synchronized (this)
 		{
-			done = answer;
-			if (code >= 200 && code < 300 || code == 403 || code >= 400 && code < 500 && code != 409 && code != 429)
+			if (inFlight == call)
 			{
-				events.removeAll(carried);
+				inFlight = null;
 			}
-			settle(sent, link, digest, code, retryAfter);
-			if (drain != null)
+			if (gen != generation)
 			{
-				if ((code < 200 || code >= 300) && code != 409)
+				// Cancelled since: a stale answer restores no result and no refusal.
+				return;
+			}
+			AccountState st = state(account);
+			long now = clock.getAsLong();
+			if (code >= 200 && code < 300)
+			{
+				st.lastOkMs = now;
+				st.lastAccepted = digest;
+			}
+			else
+			{
+				st.lastFailMs = now;
+				if (code == 403)
 				{
-					drainLeft = 0;
+					refusedLink = link;
 				}
-				continueDrain();
-				if (!inFlight)
-				{
-					drained = drain;
-					drain = null;
-				}
+				log.debug("Account sync upload answered {}", code);
 			}
+			after = listener;
 		}
-		done.complete(null);
-		if (drained != null)
-		{
-			drained.complete(null);
-		}
+		after.run();
 	}
 
-	private void settle(Map<String, Object> sent, SyncLink link, String digest, int code, String retryAfter)
-	{
-		inFlight = false;
-		long now = clock.getAsLong();
-		if (code >= 200 && code < 300)
-		{
-			lastOkMs = now;
-			lastAccepted = digest;
-			heldUntil.remove(keyOf(sent));
-			backoffMs = MIN_GAP_MS;
-			nextAllowedMs = now + MIN_GAP_MS;
-			if (pending == sent)
-			{
-				pending = null;
-				due = false;
-			}
-			return;
-		}
-		lastFailMs = now;
-		if (code == 403)
-		{
-			refusedLink = link;
-		}
-		if (code >= 400 && code < 500 && code != 409 && code != 429 && pending == sent)
-		{
-			pending = null;
-			due = false;
-		}
-		Long ra = retryAfterMs(retryAfter);
-		Object key = keyOf(sent);
-		if (code == 409 && key != null)
-		{
-			// A held account waits on its own; other accounts may send after the normal gap.
-			long wait = ra != null ? ra : backoffMs;
-			heldUntil.put(key, now + wait);
-			nextAllowedMs = now + Math.min(wait, MIN_GAP_MS);
-			log.debug("Account sync upload answered 409");
-			return;
-		}
-		nextAllowedMs = now + (ra != null ? ra : backoffMs);
-		backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS);
-		log.debug("Account sync upload answered {}", code);
-	}
-
-	static Long retryAfterMs(String header)
-	{
-		if (header == null)
-		{
-			return null;
-		}
-		try
-		{
-			long s = Long.parseLong(header.trim());
-			return Math.max(1_000L, Math.min(s * 1000L, MAX_RETRY_AFTER_MS));
-		}
-		catch (NumberFormatException e)
-		{
-			return null;
-		}
-	}
-
+	/**
+	 * What decides "changed": the snapshot without its capture time and without the time the collection log count
+	 * was last confirmed, which can move while the log stays the same.
+	 */
 	private String digest(SyncLink link, Map<String, Object> snapshot)
 	{
 		Map<String, Object> copy = new LinkedHashMap<>(snapshot);
 		copy.remove("captured_at");
+		Object log = copy.get("collection_log");
+		if (log instanceof Map)
+		{
+			Map<Object, Object> logCopy = new LinkedHashMap<>((Map<?, ?>) log);
+			logCopy.remove("verified_at_ms");
+			copy.put("collection_log", logCopy);
+		}
 		copy.put("link", link.key());
 		try
 		{
@@ -441,6 +282,41 @@ class SnapshotUploader
 		catch (NoSuchAlgorithmException e)
 		{
 			throw new IllegalStateException(e);
+		}
+	}
+
+	/** A body OkHttp may write only once, so it never sends the same upload twice on its own. */
+	static final class OneShotBody extends RequestBody
+	{
+		private final byte[] bytes;
+
+		OneShotBody(byte[] bytes)
+		{
+			this.bytes = bytes;
+		}
+
+		@Override
+		public MediaType contentType()
+		{
+			return JSON;
+		}
+
+		@Override
+		public long contentLength()
+		{
+			return bytes.length;
+		}
+
+		@Override
+		public boolean isOneShot()
+		{
+			return true;
+		}
+
+		@Override
+		public void writeTo(BufferedSink sink) throws IOException
+		{
+			sink.write(bytes);
 		}
 	}
 }

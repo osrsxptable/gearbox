@@ -2,21 +2,16 @@ package com.gearbox;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.IntPredicate;
-import java.util.function.IntToLongFunction;
 import net.runelite.api.Client;
 import net.runelite.api.EquipmentInventorySlot;
-import net.runelite.api.GrandExchangeOffer;
-import net.runelite.api.GrandExchangeOfferState;
 import net.runelite.api.Item;
 import net.runelite.api.ItemContainer;
 import net.runelite.api.Quest;
 import net.runelite.api.Skill;
-import net.runelite.api.WorldType;
 import net.runelite.api.gameval.InventoryID;
 import net.runelite.api.gameval.VarPlayerID;
 import net.runelite.api.gameval.VarbitID;
@@ -25,19 +20,10 @@ import net.runelite.client.config.RuneScapeProfileType;
 class SnapshotBuilder
 {
 	static final int SCHEMA_V = 1;
-	static final String PLUGIN_VERSION = "1.0.0";
+	static final String PLUGIN_VERSION = "1.1.0";
 
 	static final List<String> ACCOUNT_TYPES = Arrays.asList("NORMAL", "IRONMAN", "ULTIMATE_IRONMAN",
 		"HARDCORE_IRONMAN", "GROUP_IRONMAN", "HARDCORE_GROUP_IRONMAN", "UNRANKED_GROUP_IRONMAN");
-
-	static final int[][] RUNE_POUCH = {
-		{VarbitID.RUNE_POUCH_TYPE_1, VarbitID.RUNE_POUCH_QUANTITY_1},
-		{VarbitID.RUNE_POUCH_TYPE_2, VarbitID.RUNE_POUCH_QUANTITY_2},
-		{VarbitID.RUNE_POUCH_TYPE_3, VarbitID.RUNE_POUCH_QUANTITY_3},
-		{VarbitID.RUNE_POUCH_TYPE_4, VarbitID.RUNE_POUCH_QUANTITY_4},
-		{VarbitID.RUNE_POUCH_TYPE_5, VarbitID.RUNE_POUCH_QUANTITY_5},
-		{VarbitID.RUNE_POUCH_TYPE_6, VarbitID.RUNE_POUCH_QUANTITY_6},
-	};
 
 	static final Object[][] DIARIES = {
 		{"ardougne", VarbitID.ARDOUGNE_DIARY_EASY_COMPLETE, VarbitID.ARDOUGNE_DIARY_MEDIUM_COMPLETE, VarbitID.ARDOUGNE_DIARY_HARD_COMPLETE, VarbitID.ARDOUGNE_DIARY_ELITE_COMPLETE},
@@ -68,48 +54,11 @@ class SnapshotBuilder
 		VarPlayerID.CA_TASK_COMPLETED_18, VarPlayerID.CA_TASK_COMPLETED_19, VarPlayerID.CA_TASK_COMPLETED_20,
 	};
 
-	static final Object[][] STORES = {
-		{"bank", InventoryID.BANK},
-		{"looting_bag", InventoryID.LOOTING_BAG},
-		{"seed_vault", InventoryID.SEED_VAULT},
-	};
-
-	private final Map<Integer, int[][]> stored = new HashMap<>();
-	private final Map<Integer, Long> storedAtMs = new HashMap<>();
-	private int quiverId = -1;
-	private int quiverQty = -1;
-	private long quiverReadAtMs;
 	private String profile;
 	final CollectionLog collectionLog = new CollectionLog();
 
-	static boolean tracked(int containerId)
-	{
-		for (Object[] s : STORES)
-		{
-			if ((int) s[1] == containerId)
-			{
-				return true;
-			}
-		}
-		return false;
-	}
-
-	void containerChanged(int containerId, int[][] items, long nowMs)
-	{
-		if (Arrays.deepEquals(stored.get(containerId), items))
-		{
-			return;
-		}
-		stored.put(containerId, items);
-		storedAtMs.put(containerId, nowMs);
-	}
-
 	void reset()
 	{
-		stored.clear();
-		storedAtMs.clear();
-		quiverId = -1;
-		quiverQty = -1;
 		profile = null;
 		collectionLog.reset();
 	}
@@ -145,33 +94,9 @@ class SnapshotBuilder
 		return ca;
 	}
 
-	static List<Map<String, Object>> geOffers(GrandExchangeOffer[] offers)
-	{
-		List<Map<String, Object>> out = new ArrayList<>();
-		for (int i = 0; offers != null && i < offers.length; i++)
-		{
-			GrandExchangeOffer o = offers[i];
-			if (o != null && o.getState() != null && o.getState() != GrandExchangeOfferState.EMPTY)
-			{
-				out.add(OfferTracker.offerRow(i, o));
-			}
-		}
-		return out;
-	}
-
 	static String accountTypeName(int varbit)
 	{
 		return varbit >= 0 && varbit < ACCOUNT_TYPES.size() ? ACCOUNT_TYPES.get(varbit) : "UNKNOWN_" + varbit;
-	}
-
-	static List<Map<String, Object>> itemList(int[][] items)
-	{
-		List<Map<String, Object>> out = new ArrayList<>(items.length);
-		for (int[] item : items)
-		{
-			out.add(item(item[0], item[1]));
-		}
-		return out;
 	}
 
 	static Map<String, Object> item(int id, int qty)
@@ -182,21 +107,14 @@ class SnapshotBuilder
 		return m;
 	}
 
-	static Map<String, Object> storeBlock(int[][] items, IntToLongFunction price, long observedAtMs, boolean counted)
+	/** The snapshot, or null while the worn gear cannot be read (it is never sent as empty gear). */
+	Map<String, Object> build(Client client, IntPredicate placeholder, long nowMs)
 	{
-		Map<String, Object> block = new LinkedHashMap<>();
-		block.put("items", itemList(items));
-		block.put("value_gp", ContainerValue.of(items, price));
-		if (counted)
+		ItemContainer worn = client.getItemContainer(InventoryID.WORN);
+		if (worn == null)
 		{
-			block.put("item_stacks", items.length);
+			return null;
 		}
-		block.put("observed_at", observedAtMs / 1000L);
-		return block;
-	}
-
-	Map<String, Object> build(Client client, IntPredicate placeholder, IntToLongFunction price, long nowMs)
-	{
 		String profileType = RuneScapeProfileType.getCurrent(client).name();
 		profileSeen(profileType);
 		Map<String, Object> snap = new LinkedHashMap<>();
@@ -214,15 +132,10 @@ class SnapshotBuilder
 		account.put("account_hash", Long.toString(client.getAccountHash()));
 		account.put("account_type", accountTypeName(client.getVarbitValue(VarbitID.IRONMAN)));
 		account.put("profile_type", profileType);
-		account.put("current_world_members", client.getWorldType().contains(WorldType.MEMBERS));
 		snap.put("account", account);
 
-		ItemContainer worn = client.getItemContainer(InventoryID.WORN);
-		ItemContainer inv = client.getItemContainer(InventoryID.INV);
 		Map<String, Object> flags = new LinkedHashMap<>();
 		flags.put("equipment_synced", true);
-		flags.put("inventory_synced", true);
-		flags.put("bank_synced", stored.containsKey(InventoryID.BANK));
 		if (collectionLog.seen())
 		{
 			flags.put("collog_synced", true);
@@ -239,7 +152,6 @@ class SnapshotBuilder
 			Map<String, Object> sk = new LinkedHashMap<>();
 			sk.put("xp", client.getSkillExperience(s));
 			sk.put("level", client.getRealSkillLevel(s));
-			sk.put("boosted", client.getBoostedSkillLevel(s));
 			skills.put(s.getName().toLowerCase(), sk);
 		}
 		snap.put("skills", skills);
@@ -278,57 +190,19 @@ class SnapshotBuilder
 		snap.put("diaries_raw", diaries);
 		snap.put("combat_achievements_raw", combatAchievements(client));
 
-		List<Map<String, Object>> pouch = new ArrayList<>();
-		for (int[] slot : RUNE_POUCH)
-		{
-			int type = client.getVarbitValue(slot[0]);
-			int amount = client.getVarbitValue(slot[1]);
-			if (type > 0 && amount > 0)
-			{
-				Map<String, Object> rune = new LinkedHashMap<>();
-				rune.put("type_raw", type);
-				rune.put("amount", amount);
-				pouch.add(rune);
-			}
-		}
-		snap.put("rune_pouch_raw", pouch);
-
 		Map<String, Object> equipment = new LinkedHashMap<>();
-		if (worn != null)
+		for (EquipmentInventorySlot slot : EquipmentInventorySlot.values())
 		{
-			for (EquipmentInventorySlot slot : EquipmentInventorySlot.values())
+			Item item = worn.getItem(slot.getSlotIdx());
+			if (ItemReader.isValid(item, placeholder))
 			{
-				Item item = worn.getItem(slot.getSlotIdx());
-				if (ItemReader.isValid(item, placeholder))
-				{
-					equipment.put(slot.name().toLowerCase(), item(item.getId(), item.getQuantity()));
-				}
+				equipment.put(slot.name().toLowerCase(), item(item.getId(), item.getQuantity()));
 			}
 		}
 		snap.put("equipment", equipment);
-		snap.put("inventory", itemList(ItemReader.read(inv == null ? null : inv.getItems(), placeholder)));
-		snap.put("ge_offers", geOffers(client.getGrandExchangeOffers()));
 
-		int qId = client.getVarpValue(VarPlayerID.DIZANAS_QUIVER_TEMP_AMMO);
-		int qQty = client.getVarpValue(VarPlayerID.DIZANAS_QUIVER_TEMP_AMMO_AMOUNT);
-		if (qId != quiverId || qQty != quiverQty)
-		{
-			quiverId = qId;
-			quiverQty = qQty;
-			quiverReadAtMs = nowMs;
-		}
-		int[][] quiver = qId > 0 && qQty > 0 ? new int[][]{{qId, qQty}} : new int[0][];
-		snap.put("quiver_ammo", storeBlock(quiver, price, quiverReadAtMs, false));
+		snap.put("slayer", SlayerInfo.read(client));
 
-		for (Object[] s : STORES)
-		{
-			int id = (int) s[1];
-			int[][] items = stored.get(id);
-			if (items != null)
-			{
-				snap.put((String) s[0], storeBlock(items, price, storedAtMs.get(id), id == InventoryID.BANK));
-			}
-		}
 		if (collectionLog.seen())
 		{
 			snap.put("collection_log", collectionLog.block(otherPlayersLog(client),
